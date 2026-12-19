@@ -1,0 +1,49 @@
+name: Archive expiry alert
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Monitor only - check public playback index
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 40 --retry 2 --max-filesize 25000000 https://archive.org/cors/lookout-archive-index/index.csv -o index.csv
+          python3 - <<'PY'
+          import csv, datetime as dt, re
+          with open('index.csv',encoding='utf-8') as f:
+              header=f.readline()
+              meta_line=f.readline()
+              meta=re.match(r'^#lookout-index,generation=(\d+);issued=([^;,]+);expires=([^;,\s]+)',meta_line)
+              expected=['item','file','archive_id','camera_id','day','frames','bytes','md5','status']
+              try:
+                  parsed_header=next(csv.reader([header],strict=True))
+              except (csv.Error,StopIteration):
+                  parsed_header=[]
+              if parsed_header!=expected or not meta:
+                  raise SystemExit('Missing or unexpected archive index header or metadata')
+              csv_rows=csv.reader(f,strict=True)
+              valid_rows=0
+              for row in csv_rows:
+                  if len(row)!=len(expected):
+                      continue
+                  if not all(row[i].strip() for i in (0,1,2,3)):
+                      continue
+                  value=row[1].strip()
+                  if re.fullmatch(r'[^,\r\n/]+\.zip',value,re.IGNORECASE):
+                      valid_rows+=1
+              if valid_rows<200:
+                  raise SystemExit(f'Archive index has fewer than 200 valid ZIP data rows ({valid_rows})')
+              print(f'Monitor only: found {valid_rows} valid ZIP data rows')
+          issued,expires=[dt.datetime.fromisoformat(s.replace('Z','+00:00')) for s in meta.groups()[1:]]
+          now=dt.datetime.now(dt.timezone.utc)
+          if issued>now or expires<=issued:
+              raise SystemExit('Invalid index timestamps')
+          hours=(expires-now).total_seconds()/3600
+          print(f'Index expires {expires.isoformat()} ({hours:.1f} hours remaining)')
+          if hours<6:
+              raise SystemExit('Archive index expired or due within six hours. Check the PC public index timer, approvals and service log.')
+          PY
